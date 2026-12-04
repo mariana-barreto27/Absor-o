@@ -643,3 +643,5 @@ print("T_cond, T_evap, LiBr em %, efetividade SHX:", numerico_80.x)
 print(f"Área dos quatro principais: {A_principais_80:.2f} m²")
 print(f"Área específica: {A_principais_80 / Q_util_kW:.5f} m²/kW")
 print(f"COP: {COP_80:.5f}")
+
+

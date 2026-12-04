@@ -5,6 +5,10 @@ from CoolProp.CoolProp import PropsSI
 from scipy.optimize import brentq
 
 
+GERADOR_PRIMEIRO = ("gerador", "evaporador")
+EVAPORADOR_PRIMEIRO = ("evaporador", "gerador")
+
+
 @dataclass
 class CondicoesArtigo:
     Q_abs_W: float = 120_000.0
@@ -21,6 +25,18 @@ class CondicoesArtigo:
     f: float = 15.0
     eta_bomba: float = 0.50       # Ambas as bombas
     peso_area_SHX: float = 0.50   # Peso do trocador de solução na Eq. (15)
+    ordem_fonte: tuple[str, str] = GERADOR_PRIMEIRO
+
+    def __post_init__(self):
+        if self.ordem_fonte not in (GERADOR_PRIMEIRO, EVAPORADOR_PRIMEIRO):
+            raise ValueError("A fonte deve passar em série pelo gerador e pelo evaporador.")
+
+    @property
+    def T_fonte_max_evap_C(self):
+        """Limite externo superior para a temperatura de evaporação."""
+        if self.ordem_fonte == EVAPORADOR_PRIMEIRO:
+            return self.T_fonte_in_C
+        return self.T_fonte_out_C
 
 
 # T_cond [°C], T_evap [°C], x6 [kg LiBr/kg solução], efetividade do SHX.
@@ -39,7 +55,9 @@ def fonte_em_serie(Q_gerador_W, Q_evaporador_W, cc):
     """Calcula m_dot*cp da fonte e a temperatura entre os equipamentos."""
     Q_fonte_W = Q_gerador_W + Q_evaporador_W
     C_fonte_W_K = Q_fonte_W / (cc.T_fonte_in_C - cc.T_fonte_out_C)
-    T_entre_C = cc.T_fonte_in_C - Q_gerador_W / C_fonte_W_K
+    cargas_W = {"gerador": Q_gerador_W, "evaporador": Q_evaporador_W}
+    Q_primeiro_W = cargas_W[cc.ordem_fonte[0]]
+    T_entre_C = cc.T_fonte_in_C - Q_primeiro_W / C_fonte_W_K
 
     return C_fonte_W_K, T_entre_C
 
@@ -324,6 +342,13 @@ def avaliar_ciclo(ponto, cc, par):
     _, T_entre_C = fonte_em_serie(
         potencias["Q_gerador_W"], potencias["Q_evaporador_W"], cc
     )
+    primeiro, segundo = cc.ordem_fonte
+    T_fonte_C = {
+        primeiro: (cc.T_fonte_in_C, T_entre_C),
+        segundo: (T_entre_C, cc.T_fonte_out_C),
+    }
+    T_ger_in_C, T_ger_out_C = T_fonte_C["gerador"]
+    T_evap_in_C, T_evap_out_C = T_fonte_C["evaporador"]
     T_eq_abs_pobre_C = temperatura_equilibrio_solucao_C(est["P_alta_Pa"], x6)
 
     # Absorvedor e gerador usam temperaturas de equilíbrio e pareamento
@@ -338,12 +363,12 @@ def avaliar_ciclo(ponto, cc, par):
             T_cond_C - cc.T_resfriamento_out_C,
         ),
         "gerador": (
-            cc.T_fonte_in_C - est["T6_C"],
-            T_entre_C - est["T7_C"],
+            T_ger_in_C - est["T6_C"],
+            T_ger_out_C - est["T7_C"],
         ),
         "evaporador": (
-            T_entre_C - T_evap_C,
-            cc.T_fonte_out_C - T_evap_C,
+            T_evap_in_C - T_evap_C,
+            T_evap_out_C - T_evap_C,
         ),
         "trocador_solucao": (
             est["T3_C"] - est["T4_C"],
@@ -362,6 +387,7 @@ def avaliar_ciclo(ponto, cc, par):
         "vazoes": vazoes,
         "potencias": potencias,
         "T_entre_C": T_entre_C,
+        "T_fonte_C": T_fonte_C,
         "T_eq_abs_pobre_C": T_eq_abs_pobre_C,
         "diferencas_K": diferencas_K,
         "cargas_W": cargas_W,

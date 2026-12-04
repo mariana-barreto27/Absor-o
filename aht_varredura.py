@@ -35,7 +35,7 @@ def teto_termico_absorvedor_C(cc):
     # Admite diferenças terminais nulas nesses limites para calcular
     # um teto mais favorável que qualquer ponto com área finita.
     P_baixa_min = pressao_saturacao_agua_Pa(cc.T_resfriamento_out_C)
-    P_alta_max = pressao_saturacao_agua_Pa(cc.T_fonte_out_C)
+    P_alta_max = pressao_saturacao_agua_Pa(cc.T_fonte_max_evap_C)
     x_min, x_max = (valor / 100 for valor in limites_numericos(cc)[2])
 
     # Na menor pressão baixa possível, a temperatura da fonte na entrada

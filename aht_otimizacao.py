@@ -43,7 +43,7 @@ def area_especifica_ponderada(areas, cc):
 def limites_numericos(cc):
     # Em ambos os métodos o vetor usa x6 em %, para escalar a busca.
     T_min_C = cc.T_resfriamento_out_C + DT_MIN_K
-    T_max_C = cc.T_fonte_out_C - DT_MIN_K
+    T_max_C = cc.T_fonte_max_evap_C - DT_MIN_K
     return (
         (T_min_C, T_max_C),
         (T_min_C, T_max_C),
