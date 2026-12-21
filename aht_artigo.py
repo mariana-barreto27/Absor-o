@@ -13,18 +13,20 @@ EVAPORADOR_PRIMEIRO = ("evaporador", "gerador")
 class CondicoesArtigo:
     Q_abs_W: float = 120_000.0
 
-    T_processo_in_C: float = 110.0
+    T_processo_in_C: float = 120.0
     T_processo_out_C: float = 120.0
 
     T_fonte_in_C: float = 90.0
     T_fonte_out_C: float = 80.0
 
-    T_resfriamento_in_C: float = 20.0
-    T_resfriamento_out_C: float = 30.0
+    T_resfriamento_in_C: float = 25.0
+    T_resfriamento_out_C: float = 35.0
 
     f: float = 15.0
     eta_bomba: float = 0.50       # Ambas as bombas
-    peso_area_SHX: float = 0.50   # Peso do trocador de solução na Eq. (15)
+    peso_area_SHX: float = 0.0
+    eps_SHX: float = 0.80
+    shx_base_quente: bool = False
     ordem_fonte: tuple[str, str] = GERADOR_PRIMEIRO
 
     def __post_init__(self):
@@ -40,7 +42,7 @@ class CondicoesArtigo:
 
 
 # T_cond [°C], T_evap [°C], x6 [kg LiBr/kg solução], efetividade do SHX.
-PONTO_INICIAL = (32.5, 73.0, 0.63, 0.65)
+PONTO_INICIAL = (36.0, 76.77, 0.627, 0.80)
 
 # Coeficientes da seção 2.2, em W/(m² K)
 U_W_m2K = {
@@ -97,6 +99,8 @@ def estados_equilibrio_artigo(T_cond_C, T_evap_C, x_pobre, cc):
         "P_alta_Pa": P_alta_Pa,
         "x6": x6,
         "x3": x3,
+        "T8_C": T_cond_C,
+        "T10_C": T_evap_C,
         "T6_C": T6_C,
         "T3_C": T3_C,
         "T7_C": T7_C,
@@ -219,22 +223,22 @@ def estados_com_trocador(est, eps_SHX, cc, par):
     if not 0.0 <= eps_SHX < 1.0 or T3_C <= T5_C:
         raise ValueError("Efetividade ou temperaturas de entrada inválidas no SHX.")
 
-    # Eq. (5): resfriamento da solução rica, 3 -> 2.
-    T2_C = T3_C - eps_SHX * (T3_C - T5_C)
-    h2 = entalpia_solucao_J_kg(T2_C, est["x3"], par)
-
-    # Energia recuperada por kg de refrigerante.
-    q_SHX = cc.f * (est["h3_J_kg"] - h2)
-
-    # Aquecimento da solução pobre, 5 -> 4.
-    h4 = est["h5_J_kg"] + q_SHX / (cc.f - 1.0)
-    if h4 >= entalpia_solucao_J_kg(T3_C, est["x6"], par):
-        raise ValueError("A temperatura do ponto 4 alcançaria ou superaria T3.")
-
-    T4_C = T5_C
-    if h4 > entalpia_solucao_J_kg(T5_C, est["x6"], par):
+    if cc.shx_base_quente:
+        T2_C = T3_C - eps_SHX * (T3_C - T5_C)
+        h2 = entalpia_solucao_J_kg(T2_C, est["x3"], par)
+        q_SHX = cc.f * (est["h3_J_kg"] - h2)
+        h4 = est["h5_J_kg"] + q_SHX / (cc.f - 1.0)
         T4_C = brentq(
             lambda T_C: entalpia_solucao_J_kg(T_C, est["x6"], par) - h4,
+            T5_C, T3_C,
+        )
+    else:
+        T4_C = T5_C + eps_SHX * (T3_C - T5_C)
+        h4 = entalpia_solucao_J_kg(T4_C, est["x6"], par)
+        q_SHX = (cc.f - 1.0) * (h4 - est["h5_J_kg"])
+        h2 = est["h3_J_kg"] - q_SHX / cc.f
+        T2_C = brentq(
+            lambda T_C: entalpia_solucao_J_kg(T_C, est["x3"], par) - h2,
             T5_C, T3_C,
         )
 
@@ -248,6 +252,36 @@ def estados_com_trocador(est, eps_SHX, cc, par):
         "h1_J_kg": h2,  # Válvula 2 -> 1, isoentálpica.
     }
 
+
+
+def flash_valvula(est, par):
+    """Equilíbrio adiabático do estado 1, com LiBr apenas na fase líquida."""
+    pressao = est["P_baixa_Pa"]
+    concentracao = est["x3"]
+    entalpia = est["h1_J_kg"]
+
+    def equilibrio(fracao_vapor):
+        x_liquido = concentracao / (1.0 - fracao_vapor)
+        temperatura = temperatura_equilibrio_solucao_C(pressao, x_liquido)
+        h_liquido = entalpia_solucao_J_kg(temperatura, x_liquido, par)
+        h_vapor = PropsSI("Hmass", "T", temperatura + 273.15, "P", pressao, "Water")
+        h_mistura = h_liquido + fracao_vapor * (h_vapor - h_liquido)
+        return temperatura, x_liquido, h_mistura
+
+    temperatura, _, h_bolha = equilibrio(0.0)
+    if entalpia <= h_bolha:
+        temperatura = brentq(
+            lambda T: entalpia_solucao_J_kg(T, concentracao, par) - entalpia,
+            0.0, temperatura,
+        )
+        return temperatura, concentracao, 0.0
+
+    fracao_vapor = brentq(
+        lambda q: equilibrio(q)[2] - entalpia,
+        0.0, 1.0 - concentracao / 0.68,
+    )
+    temperatura, x_liquido, _ = equilibrio(fracao_vapor)
+    return temperatura, x_liquido, fracao_vapor
 
 
 def vazoes_pelo_absorvedor(est, cc):
@@ -394,10 +428,20 @@ def avaliar_ciclo(ponto, cc, par):
     }
 
 
-def dimensionar_areas(cargas_W, diferencas_K):
+def producao_vapor_kg_s(cc):
+    """Vazão de vapor saturado produzido a partir de líquido saturado."""
+    if cc.T_processo_in_C != cc.T_processo_out_C:
+        raise ValueError("A produção de vapor requer processo isotérmico.")
+    T_K = cc.T_processo_out_C + 273.15
+    h_liquido = PropsSI("Hmass", "T", T_K, "Q", 0, "Water")
+    h_vapor = PropsSI("Hmass", "T", T_K, "Q", 1, "Water")
+    return cc.Q_abs_W / (h_vapor - h_liquido)
+
+
+def dimensionar_areas(cargas_W, diferencas_K, coeficientes_U=U_W_m2K):
     """Eq. (6), com Q em W e U em W/(m² K)."""
     return {
-        nome: carga_W / (U_W_m2K[nome] * dmlt_K(*diferencas_K[nome], nome))
+        nome: carga_W / (coeficientes_U[nome] * dmlt_K(*diferencas_K[nome], nome))
         for nome, carga_W in cargas_W.items()
     }
 

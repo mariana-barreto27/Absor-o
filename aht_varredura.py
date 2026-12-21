@@ -1,4 +1,5 @@
 from dataclasses import replace
+from math import log1p
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -31,7 +32,7 @@ T_resf = (10, 15, 20, 25, 30)
 
 
 def teto_termico_absorvedor_C(cc):
-    """Limite superior de equilíbrio na extremidade quente do absorvedor."""
+    """Teto de equilíbrio do absorvedor, nas duas extremidades se isotérmico."""
     # Admite diferenças terminais nulas nesses limites para calcular
     # um teto mais favorável que qualquer ponto com área finita.
     P_baixa_min = pressao_saturacao_agua_Pa(cc.T_resfriamento_out_C)
@@ -48,14 +49,42 @@ def teto_termico_absorvedor_C(cc):
     if diferenca_gerador(x_max) < 0:
         x_max = brentq(diferenca_gerador, x_min, x_max)
 
+    x_rica_em_agua = (cc.f - 1) / cc.f * x_max
+    if cc.T_processo_in_C == cc.T_processo_out_C:
+        return temperatura_equilibrio_solucao_C(P_alta_max, x_rica_em_agua)
     return temperatura_equilibrio_solucao_C(P_alta_max, x_max)
 
 
-def calcular_malha():
-    base = CondicoesArtigo()
+T_REFERENCIA_EXERGIA_K = 25.0 + 273.15
+
+
+def cop_equivalente_exergia(cc, potencias):
+    """Razão calor útil/exergia de entrada, com referência fixa de 25 °C.
+
+    A fonte é uma corrente sensível com capacidade térmica constante.
+    À exergia da fonte soma-se o trabalho das duas bombas.
+    """
+    T_saida_K = cc.T_fonte_out_C + 273.15
+    queda_K = cc.T_fonte_in_C - cc.T_fonte_out_C
+    if queda_K <= 0 or T_saida_K < T_REFERENCIA_EXERGIA_K:
+        raise ValueError("A fonte deve resfriar sem ficar abaixo da referência de exergia.")
+    fator_exergia = 1 - T_REFERENCIA_EXERGIA_K * log1p(queda_K / T_saida_K) / queda_K
+    exergia_entrada_W = potencias["Q_fonte_W"] * fator_exergia + potencias["W_bombas_W"]
+    if exergia_entrada_W <= 0:
+        raise ValueError("A entrada de exergia precisa ser positiva.")
+    return cc.Q_abs_W / exergia_entrada_W
+
+
+def calcular_malha(base=None, *, incluir_calor=False, incluir_cop_equivalente=False,
+                   incluir_status=False):
+    if base is None:
+        base = CondicoesArtigo()
     par = ParTrabalho("Water", "LiBr")
     area = np.full((len(T_fonte), len(T_resf)), np.nan)
     cop = np.full_like(area, np.nan)
+    calor = np.full_like(area, np.nan)
+    cop_equivalente = np.full_like(area, np.nan)
+    status = np.full(area.shape, "sem_convergencia", dtype=object)
 
     for i, fonte in enumerate(T_fonte):
         for j, resf in enumerate(T_resf):
@@ -69,15 +98,17 @@ def calcular_malha():
 
             # Estimativa inicial adaptada às condições de cada cenário.
             # Aqui x6 é fração mássica: 0,615 significa 61,5%.
-            ponto_inicial = (resf + 11.5, fonte - 12.5, 0.615, 0.65)
+            ponto_inicial = (resf + 11.0, fonte - 13.0, 0.627, cc.eps_SHX)
 
             try:
                 teto_C = teto_termico_absorvedor_C(cc)
                 cenario = f"Fonte {fonte} °C, resfriamento {resf} °C"
                 if teto_C is None:
+                    status[i, j] = "limite_equilibrio_gerador"
                     print(f"{cenario}: fonte abaixo do equilíbrio no gerador.")
                     continue
                 if teto_C <= cc.T_processo_out_C:
+                    status[i, j] = "limite_equilibrio_absorvedor"
                     print(
                         f"{cenario}: limite de equilíbrio no absorvedor de "
                         f"{teto_C:.2f} °C, abaixo dos {cc.T_processo_out_C:g} °C exigidos.",
@@ -93,11 +124,18 @@ def calcular_malha():
 
             area[i, j] = area_especifica(areas, cc)
             cop[i, j] = ciclo["potencias"]["COP"]
+            calor[i, j] = ciclo["potencias"]["Q_fonte_W"] / 1000
+            if incluir_cop_equivalente:
+                cop_equivalente[i, j] = cop_equivalente_exergia(cc, ciclo["potencias"])
+            status[i, j] = "convergiu"
 
-    return area, cop
+    matrizes = (area, cop, calor) if incluir_calor else (area, cop)
+    if incluir_cop_equivalente:
+        matrizes += (cop_equivalente,)
+    return (*matrizes, status) if incluir_status else matrizes
 
 
-def salvar_mapa(dados, unidade, niveis, marcas_escala, formato, nome):
+def salvar_mapa(dados, unidade, niveis, marcas_escala, formato, nome, *, titulo=None):
     if not np.isfinite(dados).any():
         raise ValueError(f"{nome}: nenhum cenário calculado para desenhar o mapa.")
 
@@ -108,7 +146,8 @@ def salvar_mapa(dados, unidade, niveis, marcas_escala, formato, nome):
         T_resf, T_fonte, valores, shading="nearest", cmap=cmap,
         norm=BoundaryNorm(niveis, cmap.N), edgecolors="#ffffff", linewidth=0.35,
     )
-    fig.colorbar(mapa, ax=ax, label=unidade, ticks=marcas_escala)
+    fig.colorbar(mapa, ax=ax, label=unidade, ticks=marcas_escala,
+                 format=lambda valor, _: format(valor, formato))
     ax.set(
         xlabel=r"Cooling water inlet temperature [$^{\circ}$C]",
         ylabel=r"Heat source inlet temperature [$^{\circ}$C]",
@@ -116,6 +155,8 @@ def salvar_mapa(dados, unidade, niveis, marcas_escala, formato, nome):
         yticks=T_fonte,
         aspect="equal",
     )
+    if titulo:
+        ax.set_title(titulo)
     ax.xaxis.set_minor_locator(AutoMinorLocator(2))
     ax.yaxis.set_minor_locator(AutoMinorLocator(2))
     ax.grid(True, which="minor", linestyle=":", linewidth=0.4, color="gray")
@@ -129,13 +170,26 @@ def salvar_mapa(dados, unidade, niveis, marcas_escala, formato, nome):
             rotulo, cor = "—", "black"
         ax.text(T_resf[j], T_fonte[i], rotulo, ha="center", va="center", color=cor)
 
-    saida = Path(__file__).with_name(nome)
+    saida = Path(nome)
     fig.savefig(saida.with_suffix(".pdf"), bbox_inches="tight")
     fig.savefig(saida.with_suffix(".png"), dpi=600, bbox_inches="tight")
+    plt.close(fig)
+
+
+def salvar_mapa_cop_equivalente(dados, destino):
+    valores = dados[np.isfinite(dados)]
+    if not valores.size:
+        raise ValueError("Nenhum ponto viável para o mapa de COP equivalente.")
+    inferior, superior = valores.min(), valores.max()
+    if inferior == superior:
+        inferior, superior = inferior - 0.01, superior + 0.01
+    niveis = np.linspace(inferior, superior, 9)
+    salvar_mapa(dados, "Equivalent COP [kW heat / kW exergy]", niveis, niveis[::2],
+                ".2f", destino, titulo="Exergy reference temperature: 25 °C")
 
 
 if __name__ == "__main__":
-    area, cop = calcular_malha()
+    area, cop, calor, cop_eq = calcular_malha(incluir_calor=True, incluir_cop_equivalente=True)
     print(f"Cenários com solução encontrada: {np.isfinite(area).sum()} de {area.size}")
     salvar_mapa(
         area, r"Specific heat transfer area [m$^2$ kW$^{-1}$]",
@@ -147,4 +201,7 @@ if __name__ == "__main__":
         np.linspace(0.475, 0.500, 11),
         (0.480, 0.485, 0.490), ".4f", "aht_cop",
     )
-    plt.show()
+    salvar_mapa_cop_equivalente(cop_eq, "aht_cop_equivalente")
+    niveis_calor = np.linspace(np.nanmin(calor) - 0.1, np.nanmax(calor) + 0.1, 7)
+    salvar_mapa(calor, "Required waste heat [kW]", niveis_calor, niveis_calor[::2],
+                ".1f", "aht_calor_residual")

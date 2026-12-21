@@ -108,7 +108,10 @@ def avaliar_double_lift(ponto, cc, par):
 
 
 def main():
-    cc = CondicoesArtigo(T_fonte_in_C=75.0, T_fonte_out_C=65.0)
+    cc = CondicoesArtigo(
+        T_fonte_in_C=75.0, T_fonte_out_C=65.0, T_processo_in_C=110.0,
+        T_resfriamento_in_C=20.0, T_resfriamento_out_C=30.0, shx_base_quente=True,
+    )
     par = ParTrabalho(refrigerante="Water", absorvente="LiBr")
     ponto = PontoDoubleLift()
     resultado = avaliar_double_lift(ponto, cc, par)

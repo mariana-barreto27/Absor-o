@@ -30,7 +30,9 @@ def main():
     base = CondicoesArtigo()
     casos = (
         (base, PONTO_INICIAL),
-        (replace(base, T_fonte_in_C=80.0, T_fonte_out_C=70.0), (30.5, 68.5, 0.62, 0.70)),
+        (replace(base, T_fonte_in_C=80.0, T_fonte_out_C=70.0,
+                 T_resfriamento_in_C=15.0, T_resfriamento_out_C=25.0),
+         (26.0, 69.0, 0.65, base.eps_SHX)),
     )
 
     for cc_caso, ponto_inicial in casos:
