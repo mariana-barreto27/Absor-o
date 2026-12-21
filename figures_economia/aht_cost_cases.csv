@@ -1,0 +1,7 @@
+case,Q_util_kW,area_four_m2,c_ACH_USD,c_AHT_USD
+"Article: 90/25 C, MIN/MAX",120,55.8,48913.04,73369.56
+"Article: 90/25 C, SQR",120,58.2,49827.8,74741.7
+Article: 90/15 C,120,36.0,40334.69,60502.03
+Article: 80/15 C,120,129.2,70771.94,106157.91
+170 kW extrapolation at 90/25 C (same specific area),170,79.05,57014.12,85521.18
+"Historical preliminary 170 kW pinch case, 100/30 C",170,32.2,38402.74,57604.11

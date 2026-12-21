@@ -1,3 +1,4 @@
+import csv
 from dataclasses import replace
 from math import log1p
 from pathlib import Path
@@ -8,13 +9,8 @@ from matplotlib.ticker import AutoMinorLocator
 import numpy as np
 from scipy.optimize import brentq
 
-try:
-    from hpdac.utils.plotstyle import MM
-except ModuleNotFoundError as erro:
-    if erro.name not in {"hpdac", "hpdac.utils", "hpdac.utils.plotstyle"}:
-        raise
-    # O guia HP-DAC autoriza usar a célula oficial de estilo fora do pacote.
-    from hpdac_plotstyle import MM
+from hpdac_plotstyle import MM
+from analise_economica import plot_cost_maps, export_cost_grid
 
 from aht_artigo import (
     CondicoesArtigo,
@@ -76,7 +72,9 @@ def cop_equivalente_exergia(cc, potencias):
 
 
 def calcular_malha(base=None, *, incluir_calor=False, incluir_cop_equivalente=False,
-                   incluir_status=False):
+                   incluir_status=False, incluir_refrigeracao=False):
+    """Varredura com cargas em kW. Opcionalmente retorna Q_evap e Q_cond
+    (nessa ordem, antes de status), preservando a interface anterior."""
     if base is None:
         base = CondicoesArtigo()
     par = ParTrabalho("Water", "LiBr")
@@ -84,6 +82,8 @@ def calcular_malha(base=None, *, incluir_calor=False, incluir_cop_equivalente=Fa
     cop = np.full_like(area, np.nan)
     calor = np.full_like(area, np.nan)
     cop_equivalente = np.full_like(area, np.nan)
+    refrigeracao = np.full_like(area, np.nan)
+    rejeicao = np.full_like(area, np.nan)
     status = np.full(area.shape, "sem_convergencia", dtype=object)
 
     for i, fonte in enumerate(T_fonte):
@@ -125,19 +125,27 @@ def calcular_malha(base=None, *, incluir_calor=False, incluir_cop_equivalente=Fa
             area[i, j] = area_especifica(areas, cc)
             cop[i, j] = ciclo["potencias"]["COP"]
             calor[i, j] = ciclo["potencias"]["Q_fonte_W"] / 1000
+            refrigeracao[i, j] = ciclo["potencias"]["Q_evaporador_W"] / 1000
+            rejeicao[i, j] = ciclo["potencias"]["Q_condensador_W"] / 1000
             if incluir_cop_equivalente:
-                cop_equivalente[i, j] = cop_equivalente_exergia(cc, ciclo["potencias"])
+                try:
+                    cop_equivalente[i, j] = cop_equivalente_exergia(cc, ciclo["potencias"])
+                except ValueError as erro:
+                    print(f"{cenario}: COP equivalente indisponível: {erro}", flush=True)
             status[i, j] = "convergiu"
 
     matrizes = (area, cop, calor) if incluir_calor else (area, cop)
     if incluir_cop_equivalente:
         matrizes += (cop_equivalente,)
+    if incluir_refrigeracao:
+        matrizes += (refrigeracao, rejeicao)
     return (*matrizes, status) if incluir_status else matrizes
 
 
 def salvar_mapa(dados, unidade, niveis, marcas_escala, formato, nome, *, titulo=None):
     if not np.isfinite(dados).any():
-        raise ValueError(f"{nome}: nenhum cenário calculado para desenhar o mapa.")
+        print(f"{nome}: nenhum cenário calculado; mapa não gerado.")
+        return
 
     fig, ax = plt.subplots(figsize=(190 * MM, 120 * MM))
     valores = np.ma.masked_invalid(dados)
@@ -179,7 +187,8 @@ def salvar_mapa(dados, unidade, niveis, marcas_escala, formato, nome, *, titulo=
 def salvar_mapa_cop_equivalente(dados, destino):
     valores = dados[np.isfinite(dados)]
     if not valores.size:
-        raise ValueError("Nenhum ponto viável para o mapa de COP equivalente.")
+        print("Nenhum ponto viável para o mapa de COP equivalente.")
+        return
     inferior, superior = valores.min(), valores.max()
     if inferior == superior:
         inferior, superior = inferior - 0.01, superior + 0.01
@@ -188,8 +197,48 @@ def salvar_mapa_cop_equivalente(dados, destino):
                 ".2f", destino, titulo="Exergy reference temperature: 25 °C")
 
 
-if __name__ == "__main__":
-    area, cop, calor, cop_eq = calcular_malha(incluir_calor=True, incluir_cop_equivalente=True)
+def salvar_capacidades_termicas(calor, refrigeracao, rejeicao, status, base, pasta="."):
+    """Exporta cargas térmicas do AHT a uma potência útil fixa.
+
+    Q_evap é calor retirado da fonte quente, não produção de água gelada.
+    Q_cond é calor rejeitado para a água de resfriamento.
+    Q_fonte = Q_gen + Q_evap (fonte em série).
+    """
+    pasta = Path(pasta)
+    pasta.mkdir(parents=True, exist_ok=True)
+    for dados, rotulo, nome in (
+        (refrigeracao, "Evaporator cooling capacity [kW]", "aht_refrigeracao"),
+        (rejeicao, "Condenser heat rejection [kW]", "aht_rejeicao_calor"),
+    ):
+        valores = dados[np.isfinite(dados)]
+        if valores.size:
+            niveis = np.linspace(valores.min() - 0.1, valores.max() + 0.1, 9)
+            salvar_mapa(dados, rotulo, niveis, niveis[::2], ".1f", pasta / nome)
+
+    caminho = pasta / "aht_capacidades_termicas.csv"
+    with caminho.open("w", newline="", encoding="utf-8") as arquivo:
+        escritor = csv.writer(arquivo)
+        escritor.writerow(("fonte_C", "resfriamento_C", "status",
+                           "Q_abs_requerido_kW", "Q_abs_kW", "Q_gerador_kW",
+                           "Q_evaporador_kW", "Q_condensador_kW", "Q_fonte_kW"))
+        for i, fonte in enumerate(T_fonte):
+            for j, resf in enumerate(T_resf):
+                q_abs = base.Q_abs_W / 1000
+                q_evap = refrigeracao[i, j]
+                q_fonte = calor[i, j]
+                escritor.writerow((fonte, resf, status[i, j], q_abs,
+                                   q_abs if np.isfinite(q_fonte) else np.nan,
+                                   q_fonte - q_evap, q_evap,
+                                   rejeicao[i, j], q_fonte))
+    return caminho
+
+
+def main():
+    base = CondicoesArtigo()
+    area, cop, calor, cop_eq, refrigeracao, rejeicao, status = calcular_malha(
+        base, incluir_calor=True, incluir_cop_equivalente=True,
+        incluir_status=True, incluir_refrigeracao=True,
+    )
     print(f"Cenários com solução encontrada: {np.isfinite(area).sum()} de {area.size}")
     salvar_mapa(
         area, r"Specific heat transfer area [m$^2$ kW$^{-1}$]",
@@ -202,6 +251,32 @@ if __name__ == "__main__":
         (0.480, 0.485, 0.490), ".4f", "aht_cop",
     )
     salvar_mapa_cop_equivalente(cop_eq, "aht_cop_equivalente")
-    niveis_calor = np.linspace(np.nanmin(calor) - 0.1, np.nanmax(calor) + 0.1, 7)
-    salvar_mapa(calor, "Required waste heat [kW]", niveis_calor, niveis_calor[::2],
-                ".1f", "aht_calor_residual")
+    if np.isfinite(calor).any():
+        niveis_calor = np.linspace(np.nanmin(calor) - 0.1, np.nanmax(calor) + 0.1, 7)
+        salvar_mapa(calor, "Required waste heat [kW]", niveis_calor, niveis_calor[::2],
+                    ".1f", "aht_calor_residual")
+    salvar_capacidades_termicas(calor, refrigeracao, rejeicao, status, base)
+
+    # Eq. (10): area is already specific (m²/kW, four exchangers).
+    # Derive the duty from the SAME conditions used in the sweep.
+    Q_util_kW = base.Q_abs_W / 1000
+    pasta = Path("figures_economia")
+    custos = plot_cost_maps(T_fonte, T_resf, area, Q_util_kW, pasta=pasta)
+    export_cost_grid(T_fonte, T_resf, area, Q_util_kW, pasta, status=status, cop=cop)
+    if base.T_fonte_in_C in T_fonte and base.T_resfriamento_in_C in T_resf:
+        i, j = T_fonte.index(base.T_fonte_in_C), T_resf.index(base.T_resfriamento_in_C)
+        if np.isfinite(area[i, j]):
+            print(f"Capacidades na referência: Q_evap = {refrigeracao[i,j]:.2f} kW | "
+                  f"Q_cond = {rejeicao[i,j]:.2f} kW | "
+                  f"Q_fonte = {calor[i,j]:.2f} kW")
+            print(f"Referência ({T_fonte[i]} °C / {T_resf[j]} °C): "
+                  f"A_ov = {area[i,j]*Q_util_kW:.2f} m² | "
+                  f"ACH = US$ {custos['ACH'][i,j]*1000:,.2f} | "
+                  f"AHT = US$ {custos['AHT'][i,j]*1000:,.2f}")
+        else:
+            print(f"Referência inviável: {status[i, j]}")
+    print(f"Mapas econômicos: {pasta.resolve()}")
+
+
+if __name__ == "__main__":
+    main()
